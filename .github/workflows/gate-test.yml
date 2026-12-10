@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: MIT
+# Phase 0 spike (V4 follow-up, plan A3) for ses-lmtp-bridge. Sandbox repo only.
+# Checks that a required status check `gate`, pinned to the reviewer App's integration ID,
+# can only be satisfied by that App (not by GITHUB_TOKEN), and that the agent App can then merge.
+name: gate-test
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  author:
+    runs-on: ubuntu-24.04
+    environment: agent
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      pr: ${{ steps.pr.outputs.pr }}
+      sha: ${{ steps.pr.outputs.sha }}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - id: pr
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          RUN: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          main_sha=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)
+          gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/g/$RUN" -f sha="$main_sha" >/dev/null
+          sha=$(gh api -X PUT "repos/$REPO/contents/tests/gate-$RUN.txt" -f message="test: gate $RUN" -f branch="g/$RUN" \
+            -f content="$(printf 'run %s\n' "$RUN" | base64 -w0)" --jq .commit.sha)
+          pr=$(gh pr create -R "$REPO" -B main -H "g/$RUN" -t "test: pinned gate check" -b "gate spike" | sed 's#.*/##')
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  spoof:
+    needs: author
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      checks: write
+      pull-requests: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.author.outputs.pr }}
+          SHA: ${{ needs.author.outputs.sha }}
+        run: |
+          set -uo pipefail
+          state() { gh pr view "$PR" -R "$REPO" --json mergeStateStatus --jq .mergeStateStatus; }
+          sleep 10
+          echo "before any gate: $(state)" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh api -X POST "repos/$REPO/check-runs" -f name=gate -f head_sha="$SHA" -f status=completed -f conclusion=success \
+            --jq '"spoof gate posted by app=\(.app.slug)"' | tee -a "$GITHUB_STEP_SUMMARY"
+          sleep 10
+          echo "after GITHUB_TOKEN gate: $(state)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  gate:
+    needs: [author, spoof]
+    runs-on: ubuntu-24.04
+    environment: reviewer
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.author.outputs.pr }}
+          SHA: ${{ needs.author.outputs.sha }}
+        run: |
+          set -uo pipefail
+          gh api -X POST "repos/$REPO/check-runs" -f name=gate -f head_sha="$SHA" -f status=completed -f conclusion=success \
+            --jq '"reviewer gate posted by app=\(.app.slug)"' | tee -a "$GITHUB_STEP_SUMMARY"
+          sleep 10
+          echo "after reviewer gate: $(gh pr view "$PR" -R "$REPO" --json mergeStateStatus --jq .mergeStateStatus)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  merge:
+    needs: [author, gate]
+    runs-on: ubuntu-24.04
+    environment: agent
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.author.outputs.pr }}
+        run: |
+          set -uo pipefail
+          rc=0; out=$(gh pr merge "$PR" -R "$REPO" --squash 2>&1) || rc=$?
+          echo "agent merge rc=$rc: $out" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -eq 0 ]; then
+            sha=$(gh pr view "$PR" -R "$REPO" --json mergeCommit --jq .mergeCommit.oid)
+            gh api "repos/$REPO/commits/$sha" --jq '"squash verified=\(.commit.verification.verified) reason=\(.commit.verification.reason) committer=\(.commit.committer.name)"' \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
