@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: MIT
+# Phase 0 spike (A21) for ses-lmtp-bridge. Sandbox repo only.
+# Checks that GraphQL createCommitOnBranch with an agent App installation token yields a
+# GitHub-verified commit authored by the App bot.
+name: graphql-commit-test
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  commit:
+    runs-on: ubuntu-24.04
+    environment: agent
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          RUN: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          main_sha=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)
+          gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/q/$RUN" -f sha="$main_sha" >/dev/null
+          content=$(printf 'run %s\n' "$RUN" | base64 -w0)
+          sha=$(gh api graphql \
+            -f query='mutation($repo:String!,$branch:String!,$head:GitObjectID!,$path:String!,$content:Base64String!){
+              createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},
+                expectedHeadOid:$head, message:{headline:"test: graphql commit"},
+                fileChanges:{additions:[{path:$path,contents:$content}]}}){ commit { oid } } }' \
+            -f repo="$REPO" -f branch="q/$RUN" -f head="$main_sha" -f path="tests/gql-$RUN.txt" -f content="$content" \
+            --jq .data.createCommitOnBranch.commit.oid)
+          gh api "repos/$REPO/commits/$sha" \
+            --jq '"graphql commit verified=\(.commit.verification.verified) reason=\(.commit.verification.reason) author=\(.author.login) committer=\(.committer.login)"' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
