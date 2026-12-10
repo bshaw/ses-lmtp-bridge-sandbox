@@ -1,0 +1,2 @@
+# Spike: only paths under /protected/ need the human owner.
+/protected/ @bshaw
