@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: MIT
+# Phase 0 governance spike (V4/V5/V6) for ses-lmtp-bridge. Sandbox repo only.
+name: governance-test
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  author:
+    runs-on: ubuntu-24.04
+    environment: agent
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      pr_api: ${{ steps.prs.outputs.pr_api }}
+      pr_git: ${{ steps.prs.outputs.pr_git }}
+      pr_owner: ${{ steps.prs.outputs.pr_owner }}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: prs
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          SLUG: ${{ steps.token.outputs.app-slug }}
+          RUN: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          main_sha=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)
+          api_commit() { # branch path -> commit via Contents API (GitHub signs it for the App)
+            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$1" -f sha="$main_sha" >/dev/null
+            gh api -X PUT "repos/$REPO/contents/$2" -f message="test: $1" -f branch="$1" \
+              -f content="$(printf 'run %s\n' "$RUN" | base64 -w0)" >/dev/null
+          }
+          api_commit "t/$RUN-api" "tests/api-$RUN.txt"
+          api_commit "t/$RUN-owner" "protected/owner-$RUN.txt"
+          # Unsigned commit pushed with plain git as the App bot identity.
+          uid=$(gh api "users/${SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${uid}+${SLUG}[bot]@users.noreply.github.com"
+          git switch -c "t/$RUN-git"
+          mkdir -p tests && printf 'run %s\n' "$RUN" > "tests/git-$RUN.txt"
+          git add tests && git commit -q -m "test: unsigned git commit"
+          # Token via env-provided git config (not argv, not the remote URL).
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            git push -q origin "t/$RUN-git"
+          mk() { gh pr create -R "$REPO" -B main -H "$1" -t "$2" -b "governance spike" | sed 's#.*/##'; }
+          echo "pr_api=$(mk "t/$RUN-api" 'test: API-signed commit')" >> "$GITHUB_OUTPUT"
+          echo "pr_git=$(mk "t/$RUN-git" 'test: unsigned git commit')" >> "$GITHUB_OUTPUT"
+          echo "pr_owner=$(mk "t/$RUN-owner" 'test: CODEOWNERS path')" >> "$GITHUB_OUTPUT"
+
+  approve:
+    needs: author
+    runs-on: ubuntu-24.04
+    environment: reviewer
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PRS: ${{ needs.author.outputs.pr_api }} ${{ needs.author.outputs.pr_git }} ${{ needs.author.outputs.pr_owner }}
+        run: |
+          set -euo pipefail
+          for n in $PRS; do gh pr review "$n" -R "$REPO" --approve -b "gate: approved (spike)"; done
+
+  verify:
+    needs: [author, approve]
+    runs-on: ubuntu-24.04
+    environment: agent
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_API: ${{ needs.author.outputs.pr_api }}
+          PR_GIT: ${{ needs.author.outputs.pr_git }}
+          PR_OWNER: ${{ needs.author.outputs.pr_owner }}
+        run: |
+          set -uo pipefail
+          sleep 15
+          {
+            echo "## Governance spike results"
+            for pair in "api:$PR_API" "git:$PR_GIT" "owner:$PR_OWNER"; do
+              name=${pair%%:*}; n=${pair##*:}
+              echo "### PR #$n ($name)"
+              echo '```'
+              gh pr view "$n" -R "$REPO" --json reviewDecision,mergeStateStatus,mergeable --jq '"reviewDecision=\(.reviewDecision) mergeState=\(.mergeStateStatus) mergeable=\(.mergeable)"'
+              gh api "repos/$REPO/pulls/$n/commits" --jq '.[] | "head commit verified=\(.commit.verification.verified) reason=\(.commit.verification.reason)"'
+              out=$(gh pr merge "$n" -R "$REPO" --squash 2>&1); rc=$?
+              echo "merge rc=$rc: $out"
+              if [ $rc -eq 0 ]; then
+                sha=$(gh pr view "$n" -R "$REPO" --json mergeCommit --jq .mergeCommit.oid)
+                gh api "repos/$REPO/commits/$sha" --jq '"squash commit verified=\(.commit.verification.verified) reason=\(.commit.verification.reason) committer=\(.commit.committer.name)"'
+              fi
+              echo '```'
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
